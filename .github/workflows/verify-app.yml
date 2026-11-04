@@ -1,0 +1,113 @@
+# Read-only gates for the exact push/PR commit: publishing-tool regressions, Android
+# unit tests, lint and a debug APK. Signed optimized builds and release-APK gates stay
+# local because CI has no signing credentials. Failed reports are retained for diagnosis.
+
+name: Verify the app
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-app-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-tests-and-lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out this commit
+        run: |
+          set -euo pipefail
+          git init --quiet .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git fetch --quiet --depth 1 origin "$GITHUB_SHA"
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -f app/build.gradle.kts
+
+      - name: Publishing tool regression tests
+        run: |
+          set -euo pipefail
+          python3 -B tools/verify_ci_tests.py python
+
+      - name: Pick a JDK 17+
+        # AGP 8.13 needs 17 or newer. The runner image ships several; anything at 17 or
+        # above builds this project, so the first candidate that reports a usable version
+        # wins, and a missing JDK fails here rather than inside Gradle.
+        run: |
+          set -euo pipefail
+          for home in "$JAVA_HOME" /usr/lib/jvm/temurin-21-jdk-amd64 /usr/lib/jvm/temurin-17-jdk-amd64 /usr/lib/jvm/msopenjdk-17-amd64 /usr/lib/jvm/java-17-openjdk-amd64; do
+            [ -n "${home:-}" ] || continue
+            [ -x "$home/bin/java" ] || continue
+            version=$("$home/bin/java" -version 2>&1 | head -1)
+            echo "candidate $home: $version"
+            case "$version" in
+              *'"17'*|*'"18'*|*'"19'*|*'"20'*|*'"21'*|*'"22'*|*'"23'*|*'"24'*|*'"25'*)
+                echo "JAVA_HOME=$home" >> "$GITHUB_ENV"
+                echo "using $home"
+                exit 0
+                ;;
+            esac
+          done
+          echo "找不到 17 及以上的 JDK，无法构建" >&2
+          exit 1
+
+      - name: Android SDK 36
+        # compileSdk 36 and build-tools 36.0.0 are what the build asks for. The runner image
+        # usually has the SDK but not always this platform, so the missing pieces are
+        # installed from the image's own sdkmanager — and their licences accepted first,
+        # which is what a non-interactive install otherwise stalls on.
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [ -z "$sdk" ] || [ ! -d "$sdk" ]; then
+            echo "运行镜像没有 Android SDK（ANDROID_SDK_ROOT/ANDROID_HOME 均未设置）" >&2
+            exit 1
+          fi
+          manager=""
+          for candidate in \
+            "$sdk/cmdline-tools/latest/bin/sdkmanager" \
+            "$sdk/cmdline-tools/bin/sdkmanager" \
+            "$sdk/tools/bin/sdkmanager"; do
+            if [ -x "$candidate" ]; then manager="$candidate"; break; fi
+          done
+          if [ -n "$manager" ]; then
+            yes | "$manager" --sdk_root="$sdk" --licenses > /dev/null 2>&1 || true
+            "$manager" --sdk_root="$sdk" --install \
+              "platforms;android-36" "build-tools;36.0.0" "platform-tools" > /dev/null
+          else
+            echo "没有 sdkmanager；改用镜像里已有的 SDK（若缺 platform 36，构建会在此后失败）" >&2
+          fi
+          test -d "$sdk/platforms/android-36" || {
+            echo "platforms/android-36 仍不存在，无法编译 compileSdk 36" >&2
+            exit 1
+          }
+          echo "ANDROID_SDK_ROOT=$sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+
+      - name: Unit tests, lint and debug APK
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest :app:lint :app:assembleDebug
+          python3 -B tools/verify_ci_tests.py android
+
+      - name: Upload reports when something failed
+        if: failure()
+        # `actions/upload-artifact` is GitHub's own action; it is the one exception here,
+        # because a failing run whose reports vanish is a failing run nobody can diagnose.
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports
+          path: |
+            app/build/reports/lint-results-debug.html
+            app/build/reports/tests/testDebugUnitTest
+            app/build/test-results/testDebugUnitTest
+          if-no-files-found: ignore
+          retention-days: 7

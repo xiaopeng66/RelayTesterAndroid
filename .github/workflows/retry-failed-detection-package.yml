@@ -1,0 +1,92 @@
+# Re-runs failed jobs of the detection-package publishing workflow.
+#
+# Why this exists next to the retries inside `update_fingerprint_package.py`: those cover
+# the calls that fail transiently *inside* a step. Everything else — a job the runner
+# killed, a clone that never started, an unexpected exception, a GitHub-side outage — used
+# to leave a red run that nobody sees until the next daily schedule, 24 hours later. This
+# workflow requests a retry when notified, with an hourly scheduled fallback.
+#
+# What it can and cannot do, deliberately:
+#   * it only calls `rerun-failed-jobs`: repository commit and inputs stay fixed, while
+#     the publishing workflow resolves upstream HEAD again on each attempt;
+#   * it asks for `actions: write` and nothing else. No `contents: write`, so it cannot
+#     touch the release, its assets, or any file in the repository — a compromised or
+#     broken watchdog cannot corrupt a published package;
+#   * deterministic builds and asset readback avoid unnecessary healthy replacements;
+#     force=true still uploads, and a fresh upstream revision can change the rebuilt bytes;
+#   * `tools/retry_failed_runs.py` caps the work at `--max-attempts` and a time window;
+#     a run that fails repeatedly stays red on purpose.
+#
+# Two triggers, on purpose:
+#   * `workflow_run` reacts to a completed publish run; delivery and runner availability
+#     determine when a retry starts, so this is not a recovery-time guarantee;
+#   * `schedule` is the safety net for the case where the watchdog itself was skipped —
+#     a dropped `workflow_run` delivery, or a repository that was quiet when the failure
+#     happened. It re-examines the same window and finds nothing new when all is well.
+#
+# Security shape, same posture as the publish workflow: no third-party actions (plain git
+# and python from the runner image), no `push`/`pull_request` triggers, and the only
+# credential is the run's own short-lived GITHUB_TOKEN.
+
+name: Retry failed detection package runs
+
+on:
+  workflow_run:
+    workflows: ["Update detection package"]
+    types: [completed]
+  schedule:
+    # Hourly, off the hour: GitHub delays or drops runs scheduled at peak load.
+    - cron: "41 * * * *"
+  workflow_dispatch:
+    inputs:
+      max_attempts:
+        description: 同一个运行最多跑到第几次 attempt（默认 3 = 原始 + 2 次重跑）
+        type: number
+        default: 3
+
+permissions:
+  # `rerun-failed-jobs` is the whole job; that endpoint needs actions: write. Nothing here
+  # needs contents: write, so it is not asked for.
+  actions: write
+
+# The watchdog itself must not overlap: two of them could otherwise try to re-run the
+# same run at the same moment.
+concurrency:
+  group: retry-failed-detection-package
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name != 'workflow_run' || github.event.workflow_run.head_branch == github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out this repository
+        run: |
+          set -euo pipefail
+          git init --quiet work
+          git -C work remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C work fetch --quiet --depth 1 origin "$GITHUB_SHA"
+          git -C work checkout --quiet --detach FETCH_HEAD
+          test "$(git -C work rev-parse HEAD)" = "$GITHUB_SHA"
+
+      - name: Publishing tool regression tests
+        working-directory: work
+        run: |
+          set -euo pipefail
+          python3 -B tools/verify_ci_tests.py python
+
+      - name: Re-run failed jobs
+        working-directory: work
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # GITHUB_REPOSITORY is already set by the runner; passing it explicitly keeps the
+          # tool honest about which repository it is watching.
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          # Empty on the `workflow_run` and `schedule` triggers (the input only exists for a
+          # manual dispatch); the shell default below turns that into 3 without depending on
+          # how a missing expression context compares to a number.
+          MAX_ATTEMPTS: ${{ inputs.max_attempts }}
+        run: |
+          set -euo pipefail
+          python3 tools/retry_failed_runs.py --max-attempts "${MAX_ATTEMPTS:-3}"
