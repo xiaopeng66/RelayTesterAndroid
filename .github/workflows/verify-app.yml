@@ -37,26 +37,29 @@ jobs:
           set -euo pipefail
           python3 -B tools/verify_ci_tests.py python
 
-      - name: Pick a JDK 17+
-        # AGP 8.13 needs 17 or newer. The runner image ships several; anything at 17 or
-        # above builds this project, so the first candidate that reports a usable version
-        # wins, and a missing JDK fails here rather than inside Gradle.
+      - name: Pick a JDK 17-24
+        # AGP 8.13 needs 17 or newer, and Gradle 8.14 supports running on Java 17–24. The
+        # runner image ships several; the first candidate that reports a supported version
+        # wins, and a missing JDK fails here rather than inside Gradle. Java 25 is left out
+        # on purpose: its four-part version string (25.0.5.1) crashes the bundled Kotlin
+        # compiler's JavaVersion parser, so preferring the image's 21/17 installs is safer
+        # than accepting whatever JAVA_HOME currently points at.
         run: |
           set -euo pipefail
-          for home in "$JAVA_HOME" /usr/lib/jvm/temurin-21-jdk-amd64 /usr/lib/jvm/temurin-17-jdk-amd64 /usr/lib/jvm/msopenjdk-17-amd64 /usr/lib/jvm/java-17-openjdk-amd64; do
+          for home in /usr/lib/jvm/temurin-21-jdk-amd64 /usr/lib/jvm/temurin-17-jdk-amd64 /usr/lib/jvm/msopenjdk-17-amd64 /usr/lib/jvm/java-17-openjdk-amd64 "$JAVA_HOME"; do
             [ -n "${home:-}" ] || continue
             [ -x "$home/bin/java" ] || continue
             version=$("$home/bin/java" -version 2>&1 | head -1)
             echo "candidate $home: $version"
             case "$version" in
-              *'"17'*|*'"18'*|*'"19'*|*'"20'*|*'"21'*|*'"22'*|*'"23'*|*'"24'*|*'"25'*)
+              *'"17'*|*'"18'*|*'"19'*|*'"20'*|*'"21'*|*'"22'*|*'"23'*|*'"24'*)
                 echo "JAVA_HOME=$home" >> "$GITHUB_ENV"
                 echo "using $home"
                 exit 0
                 ;;
             esac
           done
-          echo "找不到 17 及以上的 JDK，无法构建" >&2
+          echo "找不到 17–24 的 JDK，无法构建" >&2
           exit 1
 
       - name: Android SDK 36
