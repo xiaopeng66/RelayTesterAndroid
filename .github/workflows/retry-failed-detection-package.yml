@@ -23,6 +23,9 @@
 #   * `schedule` is the safety net for the case where the watchdog itself was skipped —
 #     a dropped `workflow_run` delivery, or a repository that was quiet when the failure
 #     happened. It re-examines the same window and finds nothing new when all is well.
+#     Like the publish workflow's schedule, this one is subject to GitHub's 60-day
+#     inactivity cutoff; the `keepalive` job in update-detection-package.yml keeps commits
+#     landing at least every 30 days so neither schedule is disabled.
 #
 # Security shape, same posture as the publish workflow: no third-party actions (plain git
 # and python from the runner image), no `push`/`pull_request` triggers, and the only

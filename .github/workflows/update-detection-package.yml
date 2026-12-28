@@ -7,6 +7,8 @@
 #   * only the default branch may publish, through schedule or workflow_dispatch;
 #   * contents: write uploads assets; issues: write records real publications. Both use
 #     the run's short-lived GITHUB_TOKEN, not a stored PAT;
+#   * `keepalive` may only push one empty commit to the default branch when the newest
+#     commit is 30 days old; it asks for contents: write and nothing else;
 #   * no third-party actions are used at all — the steps below are plain git and python
 #     from the runner image, so there is no action whose moved tag could be hijacked;
 #   * the app itself carries no credential: it only GETs public release assets from this
@@ -16,12 +18,15 @@
 # Operational notes:
 #   * GitHub runs scheduled workflows from the default branch only, so this file (and the
 #     tools it calls) have to be on `main` — a run on any other branch never fires;
-#   * GitHub switches a public repository's schedule off after 60 days without repository
-#     activity, and emails the owner when it does. Publishing needs no workaround for
-#     that: nothing breaks in the meantime (the published package simply stays as it is),
-#     and re-enabling is one click in the Actions tab, after which "Run workflow" retries
-#     on demand. A run dropped under load is likewise harmless — the next one sees the
-#     same state;
+#   * GitHub switches a public repository's scheduled workflows off after 60 days without
+#     repository activity, and emails the owner when it does. Runs, release uploads and
+#     issue comments do not count as activity; only commits do. The `keepalive` job below
+#     prevents that: it checks the default branch's newest commit daily and, once it is 30
+#     days old, pushes a single empty commit with the run's own GITHUB_TOKEN. The 30-day
+#     threshold keeps a 30-day margin against dropped or delayed scheduled runs; a
+#     GITHUB_TOKEN push does not trigger verify-app.yml, so it costs no Android CI. The
+#     same commit keeps this workflow's schedule and the retry watchdog's schedule alive.
+#     A run dropped under load is harmless — the next one sees the same state;
 #   * forks: the job would publish into the fork's own release, which no app reads, so it
 #     is harmless there. No repository guard is used, because a rename would then stop the
 #     schedule silently.
@@ -140,3 +145,48 @@ jobs:
           )
           if [ "$FORCE" = "true" ]; then args+=(--force); fi
           python3 tools/update_fingerprint_package.py "${args[@]}"
+
+  keepalive:
+    # GitHub disables scheduled workflows in public repositories after 60 days without
+    # repository activity (only commits count; successful runs and issue comments do not).
+    # Once the default branch's newest commit is 30 days old, push one empty commit to
+    # reset the clock with 30 days of margin. Pushes made with GITHUB_TOKEN do not start
+    # verify-app.yml, so this costs no Android CI and uses no stored credential.
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && github.event.repository.fork != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      # Pushing the empty keepalive commit only; no release or issue access.
+      contents: write
+    steps:
+      - name: Check out this repository
+        run: |
+          set -euo pipefail
+          git init --quiet work
+          git -C work remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          for attempt in 1 2 3; do
+            if git -C work fetch --quiet --depth 1 origin "$GITHUB_SHA"; then
+              break
+            fi
+            echo "fetch 失败（第 $attempt/3 次），稍后重试" >&2
+            sleep $((attempt * 5))
+          done
+          git -C work checkout --quiet --detach FETCH_HEAD
+          test "$(git -C work rev-parse HEAD)" = "$GITHUB_SHA"
+          test -f work/tools/keepalive_repository.py
+
+      - name: Publishing tool regression tests
+        working-directory: work
+        run: |
+          set -euo pipefail
+          python3 -B tools/verify_ci_tests.py python
+
+      - name: Keep the repository active for the scheduled workflows
+        working-directory: work
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 -B tools/keepalive_repository.py \
+            --branch "${{ github.event.repository.default_branch }}" \
+            --max-age-days 30
